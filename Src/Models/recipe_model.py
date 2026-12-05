@@ -1,16 +1,23 @@
+from Src.Core.abstract_observer import abstract_observer
 from Src.Core.base_model import base_model
+from Src.Core.event_type import event_type
 from Src.Core.exception import arguments_exception
+from Src.Core.log_subsystem import log_subsystem
 from Src.Core.validator import validator
+from Src.Dtos.log_type_enum import log_type_enum
+from Src.Logics.observer import observer
 from Src.Models.ingredient_model import ingredient_model
+from Src.Models.log_model import log_model
 from Src.Models.nomenclature_model import nomenclature_model
 from Src.Models.unit_model import unit_model
 
 
-class recipe_model(base_model):
+class recipe_model(base_model, abstract_observer):
     """
     Доменная модель: Технологическая карта (рецепт)
     Владелец рецепта (owner) - номенклатура: готовое блюдо или полуфабрикат
     Вес Брутто и Нетто рецепта - сумма весов всех ингредиентов
+    Является наблюдателем и автоматически очищает свой состав при удалении номенклатуры
     """
 
     def __init__(self, name: str, owner: nomenclature_model, preparation_method: str = "", portions: int = 1) -> None:
@@ -28,6 +35,7 @@ class recipe_model(base_model):
         self.preparation_method = preparation_method
         self.portions = portions
         self._ingredients: list[ingredient_model] = []
+        observer.add(self)
 
     @property
     def owner(self) -> nomenclature_model:
@@ -126,28 +134,48 @@ class recipe_model(base_model):
             self.remove_ingredient(ing)
         return to_remove
 
-    def collect_recipes(self, seen: set = None) -> list["recipe_model"]:
-        """Возвращает сам рецепт и все вложенные рецепты-полуфабрикаты без дубликатов"""
-        visited = seen if seen is not None else set()
-        if self.id in visited:
-            return []
+    def can_release(self, entity: object) -> bool:
+        """Проверяет, может ли рецепт сам очистить связь при удалении сущности"""
+        return (
+            isinstance(entity, nomenclature_model)
+            and self.owner != entity
+            and self.has_nomenclature(entity)
+        )
 
-        visited.add(self.id)
-        result = [self]
-        for ingredient in self._ingredients:
-            if ingredient.recipe is None:
-                continue
-            result.extend(ingredient.recipe.collect_recipes(visited))
-        return result
+    def __log_cleanup(self, level: log_type_enum, message: str) -> None:
+        """Отправляет структурированную запись об очистке рецепта в диспетчер событий"""
+        observer.create(
+            event_type.cleanup_recipe(),
+            log_model(
+                subsystem=log_subsystem.CRUD,
+                level=level,
+                event=event_type.cleanup_recipe(),
+                message=message
+            )
+        )
 
-    @staticmethod
-    def collect_all(recipes: list) -> list["recipe_model"]:
-        """Собирает плоский список уникальных рецептов, включая вложенные полуфабрикаты"""
-        seen: set[str] = set()
-        result: list[recipe_model] = []
-        for recipe in recipes:
-            result.extend(recipe.collect_recipes(seen))
-        return result
+    def handler(self, event_types: str, params: object = None) -> None:
+        """
+        Обработка события удаления номенклатуры:
+        проверяет состав рецепта, удаляет номенклатуру и логирует опeерацию
+        """
+        if event_types != event_type.delete_nomenclature():
+            return
+
+        validator.validate(params, nomenclature_model, field_name="nomenclature")
+
+        removed = self.remove_nomenclature(params)
+        if not removed:
+            self.__log_cleanup(
+                log_type_enum.DEBUG,
+                f"Проверка состава рецепта '{self.name}' при удалении номенклатуры '{params.name}' (id={params.id}): совпадений не найдено"
+            )
+            return
+
+        self.__log_cleanup(
+            log_type_enum.INFO,
+            f"Из рецепта '{self.name}' удалена номенклатура '{params.name}' (id={params.id}, позиций: {len(removed)})"
+        )
 
     @property
     def total_net_weight(self) -> float:

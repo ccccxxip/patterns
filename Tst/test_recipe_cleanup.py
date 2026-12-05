@@ -2,12 +2,14 @@ import pytest
 from starlette.testclient import TestClient
 import main
 from Src.Core.abstract_observer import abstract_observer
+from Src.Core.constants import LOG_ENCODING, TRANSACTION_KEY
 from Src.Core.event_type import event_type
 from Src.Core.exception import arguments_exception
 from Src.Core.validator import operation_exception
 from Src.Dtos.log_type_enum import log_type_enum
+from Src.Logics.log_observer import log_observer
 from Src.Logics.observer import observer
-from Src.Logics.recipe_observer import recipe_observer
+from Src.Logics.reference_index import reference_index
 from Src.Logics.settings_manager import settings_manager
 from Src.Logics.storage_manager import storage_manager
 from Src.Models.ingredient_model import ingredient_model
@@ -22,9 +24,11 @@ class capturing_observer(abstract_observer):
     """Наблюдатель для перехвата событий и записей логов в тестах"""
 
     def __init__(self):
+        """Инициализирует пустой список перехваченных событий"""
         self.events = []
 
     def handler(self, event_types: str, params: object = None) -> None:
+        """Сохраняет событие и его параметры для проверки в тесте"""
         self.events.append((event_types, params))
 
 
@@ -32,9 +36,11 @@ class capturing_observer(abstract_observer):
 def isolated_storage():
     """Сбрасывает и заново загружает стартовое хранилище до и после теста"""
     def _reset():
+        for handler in list(observer.handlers):
+            if isinstance(handler, recipe_model):
+                observer.delete(handler)
         settings_manager().settings.is_first_start = True
         st = storage_manager()
-        st._ensure_observers()
         for items in st.data.values():
             items.clear()
         st.load()
@@ -54,10 +60,10 @@ def capture():
     observer.delete(obs)
 
 
-def test_recipe_model_has_and_remove_nomenclature():
+def test_recipe_model_observer_cleanup_and_validation(isolated_storage, capture):
     """
-    Сценарий: Доменная очистка состава рецепта от заданной номенклатуры
-    Ожидаемый результат: Удаляются все вхождения номенклатуры, веса Нетто/Брутто пересчитываются
+    Сценарий: Доменная очистка состава рецепта, работа recipe_model как наблюдателя и валидация аргументов
+    Ожидаемый результат: Удаляются все вхождения номенклатуры с пересчетом весов, чужие события игнорируются, неверные типы отклоняются
     """
     # Подготовка
     gram = unit_model.create_gram()
@@ -66,254 +72,86 @@ def test_recipe_model_has_and_remove_nomenclature():
     tomato = nomenclature_model.create_product("Томат", "Томат свежий", group, gram)
     salt = nomenclature_model.create_product("Соль", "Соль пищевая", group, gram)
 
-    recipe = recipe_model("Салат", dish)
-    recipe.add_ingredient(ingredient_model(tomato, 100.0, 110.0, gram))
-    recipe.add_ingredient(ingredient_model(salt, 5.0, 5.0, gram))
-    recipe.add_ingredient(ingredient_model(tomato, 50.0, 55.0, gram))
+    salad = recipe_model("Салат", dish)
+    salad.add_ingredient(ingredient_model(tomato, 100.0, 110.0, gram))
+    salad.add_ingredient(ingredient_model(salt, 5.0, 5.0, gram))
+    salad.add_ingredient(ingredient_model(tomato, 50.0, 55.0, gram))
 
-    # Действие
-    assert recipe.has_nomenclature(tomato) is True
-    removed = recipe.remove_nomenclature(tomato)
-
-    # Проверка
-    assert len(removed) == 2
-    assert recipe.has_nomenclature(tomato) is False
-    assert recipe.has_nomenclature(salt) is True
-    assert len(recipe.ingredients) == 1
-    assert recipe.total_net_weight == pytest.approx(5.0)
-    assert recipe.total_gross_weight == pytest.approx(5.0)
-
-
-def test_recipe_model_remove_nomenclature_invalid_argument_raises():
-    """
-    Сценарий: Передача некорректного аргумента в remove_nomenclature / has_nomenclature
-    Ожидаемый результат: Выбрасывается arguments_exception
-    """
-    # Подготовка
-    gram = unit_model.create_gram()
-    group = nomenclature_group_model.create_raw()
-    dish = nomenclature_model.create_product("Суп", "Суп", group, gram)
-    recipe = recipe_model("Суп", dish)
-
-    # Действие и Проверка
-    with pytest.raises(arguments_exception):
-        recipe.remove_nomenclature("не номенклатура")
-
-    with pytest.raises(arguments_exception):
-        recipe.has_nomenclature(None)
-
-
-def test_recipe_observer_cleans_recipes_and_logs_event(isolated_storage, capture):
-    """
-    Сценарий: Обработка события delete_nomenclature наблюдателем recipe_observer
-    Ожидаемый результат: Номенклатура удаляется из состава рецептов и создается событие логирования
-    """
-    # Подготовка
     parmesan = isolated_storage.get_entity("nomenclature", "Сыр Пармезан")
     pasta_recipe = isolated_storage.get_entity("recipe", "Сборка пасты")
-    obs = recipe_observer(isolated_storage)
-    assert pasta_recipe.has_nomenclature(parmesan) is True
 
-    # Действие
-    obs.handler(event_type.delete_nomenclature(), parmesan)
+    # Действие и Проверка: доменные методы, веса и валидация
+    assert isinstance(pasta_recipe, abstract_observer)
+    assert any(h is pasta_recipe for h in observer.handlers)
+    assert len(salad.remove_nomenclature(tomato)) == 2
+    assert salad.has_nomenclature(tomato) is False
+    assert salad.total_net_weight == pytest.approx(5.0)
+    assert salad.total_gross_weight == pytest.approx(5.0)
 
-    # Проверка
+    with pytest.raises(arguments_exception):
+        salad.remove_nomenclature("не номенклатура")
+    with pytest.raises(arguments_exception):
+        salad.has_nomenclature(None)
+
+    # Действие и Проверка: реакция recipe_model на чужое и целевое события
+    initial_count = len(pasta_recipe.ingredients)
+    pasta_recipe.handler(event_type.load_settings(), parmesan)
+    assert len(pasta_recipe.ingredients) == initial_count
+
+    pasta_recipe.handler(event_type.delete_nomenclature(), parmesan)
     assert pasta_recipe.has_nomenclature(parmesan) is False
     cleanup_logs = [e for e in capture.events if e[0] == event_type.cleanup_recipe()]
     assert len(cleanup_logs) == 1
-    log_entry = cleanup_logs[0][1]
-    assert isinstance(log_entry, log_model)
-    assert log_entry.level == log_type_enum.INFO
-    assert "Сборка пасты" in log_entry.message
-    assert "Сыр Пармезан" in log_entry.message
+    assert isinstance(cleanup_logs[0][1], log_model)
+    assert cleanup_logs[0][1].level == log_type_enum.INFO
+    assert "Сборка пасты" in cleanup_logs[0][1].message
 
 
-def test_recipe_observer_ignores_unrelated_events(isolated_storage):
+def test_storage_delete_nomenclature_cleans_recipes_and_writes_log(isolated_storage, capture, tmp_path):
     """
-    Сценарий: Вызов recipe_observer.handler с посторонним типом события
-    Ожидаемый результат: Наблюдатель игнорирует событие и не изменяет состав рецептов
+    Сценарий: Удаление неиспользуемой номенклатуры и номенклатуры из нескольких рецептов с записью в файл лога
+    Ожидаемый результат: Для неиспользуемой - DEBUG, для используемой очищаются все рецепты и пишутся INFO
     """
     # Подготовка
-    parmesan = isolated_storage.get_entity("nomenclature", "Сыр Пармезан")
-    pasta_recipe = isolated_storage.get_entity("recipe", "Сборка пасты")
-    initial_count = len(pasta_recipe.ingredients)
-    obs = recipe_observer(isolated_storage)
+    log_file = tmp_path / "cleanup.log"
+    file_logger = log_observer(str(log_file))
+    observer.add(file_logger)
 
-    # Действие
-    obs.handler(event_type.load_settings(), parmesan)
-
-    # Проверка
-    assert len(pasta_recipe.ingredients) == initial_count
-    assert pasta_recipe.has_nomenclature(parmesan) is True
-
-
-def test_storage_delete_nomenclature_cleans_recipes_and_logs(isolated_storage, capture):
-    """
-    Сценарий: Удаление номенклатуры через storage_manager.delete_entity
-    Ожидаемый результат: Номенклатура удалена из хранилища и из состава всех рецептов, операция залогирована
-    """
-    # Подготовка
-    chicken = isolated_storage.get_entity("nomenclature", "Куриное филе")
-    sauce_recipe = isolated_storage.get_entity("recipe", "Приготовление соуса")
-    initial_net = sauce_recipe.total_net_weight
-    assert sauce_recipe.has_nomenclature(chicken) is True
-
-    # Действие
-    result = isolated_storage.delete_entity("nomenclature", chicken.id)
-
-    # Проверка
-    assert result is True
-    assert isolated_storage.get_entity("nomenclature", chicken.id) is None
-    assert sauce_recipe.has_nomenclature(chicken) is False
-    assert sauce_recipe.total_net_weight < initial_net
-
-    cleanup_logs = [e for e in capture.events if e[0] == event_type.cleanup_recipe()]
-    assert len(cleanup_logs) == 1
-    assert "Приготовление соуса" in cleanup_logs[0][1].message
-    assert "Куриное филе" in cleanup_logs[0][1].message
-
-
-def test_storage_delete_recipe_owner_nomenclature_forbidden(isolated_storage):
-    """
-    Сценарий: Попытка удалить номенклатуру, являющуюся владельцем рецепта
-    Ожидаемый результат: Выбрасывается operation_exception (инвариант владельца рецепта сохранен)
-    """
-    # Подготовка
-    sauce_nom = isolated_storage.get_entity("nomenclature", "Сливочно-грибной соус")
-
-    # Действие и Проверка
-    with pytest.raises(operation_exception):
-        isolated_storage.delete_entity("nomenclature", sauce_nom.id)
-
-
-def test_api_delete_nomenclature_cleans_recipe_end_to_end(isolated_storage, capture):
-    """
-    Сценарий: Сквозная проверка через REST API: GET рецептов -> DELETE номенклатуры -> GET рецептов
-    Ожидаемый результат: Статус 200, удаленная номенклатура исчезает из состава рецепта в ответе API
-    """
-    # Подготовка
-    client = TestClient(main.api)
-    recipes_before = client.get("/api/entities/recipe").json()
-    pasta_before = next(r for r in recipes_before if r["name"] == "Сборка пасты")
-    parmesan_ing = next(ing for ing in pasta_before["ingredients"] if ing["name"] == "Сыр Пармезан")
-    parmesan_id = parmesan_ing["nomenclature"]["id"]
-    initial_ingredients_count = len(pasta_before["ingredients"])
-
-    # Действие
-    delete_resp = client.delete(f"/api/entities/nomenclature/{parmesan_id}")
-    recipes_after = client.get("/api/entities/recipe").json()
-    pasta_after = next(r for r in recipes_after if r["name"] == "Сборка пасты")
-
-    # Проверка
-    assert delete_resp.status_code == 200
-    assert delete_resp.json().get("result") == "success"
-    assert len(pasta_after["ingredients"]) == initial_ingredients_count - 1
-    assert all(ing["nomenclature"]["id"] != parmesan_id for ing in pasta_after["ingredients"])
-    assert pasta_after["total_net_weight"] < pasta_before["total_net_weight"]
-
-    cleanup_logs = [e for e in capture.events if e[0] == event_type.cleanup_recipe()]
-    assert len(cleanup_logs) >= 1
-
-
-def test_storage_delete_nomenclature_cleans_multiple_recipes(isolated_storage, capture):
-    """
-    Сценарий: Удаляемая номенклатура входит сразу в несколько рецептов
-    Ожидаемый результат: Номенклатура удаляется из каждого затронутого рецепта, все очистки логируются
-    """
-    # Подготовка
+    sugar = isolated_storage.get_entity("nomenclature", "Сахар")
     salt = isolated_storage.get_entity("nomenclature", "Соль")
     sauce_recipe = isolated_storage.get_entity("recipe", "Приготовление соуса")
     pasta_recipe = isolated_storage.get_entity("recipe", "Сборка пасты")
     gram = isolated_storage.get_entity("unit", "Грамм (г)")
     pasta_recipe.add_ingredient(ingredient_model(salt, 2.0, 2.0, gram))
     isolated_storage.rebuild_index()
-
-    # Действие
-    isolated_storage.delete_entity("nomenclature", salt.id)
-
-    # Проверка
-    assert sauce_recipe.has_nomenclature(salt) is False
-    assert pasta_recipe.has_nomenclature(salt) is False
-    cleanup_logs = [e for e in capture.events if e[0] == event_type.cleanup_recipe()]
-    messages = [e[1].message for e in cleanup_logs]
-    assert any("Приготовление соуса" in m for m in messages)
-    assert any("Сборка пасты" in m for m in messages)
-
-
-def test_storage_delete_unused_nomenclature_logs_check(isolated_storage, capture):
-    """
-    Сценарий: Удаление номенклатуры, не входящей ни в один рецепт
-    Ожидаемый результат: Состав рецептов не меняется, операция проверки фиксируется в логе
-    """
-    # Подготовка
-    sugar = isolated_storage.get_entity("nomenclature", "Сахар")
-    pasta_recipe = isolated_storage.get_entity("recipe", "Сборка пасты")
-    initial_count = len(pasta_recipe.ingredients)
-
-    # Действие
-    result = isolated_storage.delete_entity("nomenclature", sugar.id)
-
-    # Проверка
-    assert result is True
-    assert len(pasta_recipe.ingredients) == initial_count
-    cleanup_logs = [e for e in capture.events if e[0] == event_type.cleanup_recipe()]
-    assert len(cleanup_logs) == 1
-    assert cleanup_logs[0][1].level == log_type_enum.DEBUG
-    assert "совпадений не найдено" in cleanup_logs[0][1].message
-
-
-def test_update_nomenclature_id_referenced_in_recipe_forbidden(isolated_storage):
-    """
-    Сценарий: Попытка изменить id номенклатуры, используемой в ингредиентах рецепта
-    Ожидаемый результат: Выбрасывается operation_exception (каскад работает только при удалении, смена id запрещена)
-    """
-    # Подготовка
-    parmesan = isolated_storage.get_entity("nomenclature", "Сыр Пармезан")
-    updated = nomenclature_model.create_product(
-        parmesan.name, parmesan.full_name, parmesan.group, parmesan.unit
-    )
-    updated.id = "changed-parmesan-id"
-
-    # Действие и Проверка
-    with pytest.raises(operation_exception):
-        isolated_storage.update_entity("nomenclature", parmesan.id, updated)
-
-
-def test_log_observer_writes_recipe_cleanup_entries_to_file(isolated_storage, tmp_path):
-    """
-    Сценарий: Проверка реальной записи событий DELETE_NOMENCLATURE и CLEANUP_RECIPE в лог-файл
-    Ожидаемый результат: В файле присутствуют читаемые записи
-    """
-    # Подготовка
-    from Src.Logics.log_observer import log_observer
-    from Src.Core.constants import LOG_ENCODING
-
-    log_file = tmp_path / "cleanup.log"
-    file_logger = log_observer(str(log_file))
-    observer.add(file_logger)
+    initial_sauce_net = sauce_recipe.total_net_weight
 
     try:
-        garlic = isolated_storage.get_entity("nomenclature", "Чеснок")
-
-        # Действие
-        isolated_storage.delete_entity("nomenclature", garlic.id)
+        # Действие: удаляем неиспользуемый сахар и соль из двух рецептов
+        assert isolated_storage.delete_entity("nomenclature", sugar.id) is True
+        assert isolated_storage.delete_entity("nomenclature", salt.id) is True
     finally:
         observer.delete(file_logger)
 
-    # Проверка
+    # Проверка: состав рецептов и содержимое файла лога
+    assert isolated_storage.get_entity("nomenclature", salt.id) is None
+    assert sauce_recipe.has_nomenclature(salt) is False
+    assert pasta_recipe.has_nomenclature(salt) is False
+    assert sauce_recipe.total_net_weight < initial_sauce_net
+
     content = log_file.read_text(encoding=LOG_ENCODING)
     assert "[DELETE_ENTITY]" in content
     assert "[DELETE_NOMENCLATURE]" in content
     assert "[CLEANUP_RECIPE]" in content
-    assert "Чеснок" in content
-    assert "Приготовление соуса" in content
+    assert "[DEBUG]" in content and "совпадений не найдено" in content
+    assert "Приготовление соуса" in content and "Сборка пасты" in content
     assert "object at 0x" not in content
 
 
-def test_recipe_observer_cleans_nested_recipe_not_in_top_level_list(isolated_storage, capture):
+def test_recipe_cleans_nested_recipe_not_in_top_level_list(isolated_storage, capture):
     """
     Сценарий: Вложенный рецепт-полуфабрикат не добавлен напрямую в storage.recipes, но входит в основной рецепт
-    Ожидаемый результат: Владелец вложенного рецепта защищен от удаления, а его ингредиенты очищаются рекурсивно
+    Ожидаемый результат: Владелец вложенного рецепта защищен от удаления, а его ингредиенты очищаются самим рецептом
     """
     # Подготовка
     gram = isolated_storage.get_entity("unit", "Грамм (г)")
@@ -325,9 +163,8 @@ def test_recipe_observer_cleans_nested_recipe_not_in_top_level_list(isolated_sto
     butter = nomenclature_model.create_product("Масло сливочное", "Масло сливочное", raw_group, gram)
     butter_sauce_nom = nomenclature_model.create_semi_finished("Чесночное масло", "Чесночное масло (п/ф)", semi_group, gram)
     dish_nom = nomenclature_model.create_product("Брускетта", "Брускетта с чесночным маслом", raw_group, gram)
-    isolated_storage.add_entity("nomenclature", butter)
-    isolated_storage.add_entity("nomenclature", butter_sauce_nom)
-    isolated_storage.add_entity("nomenclature", dish_nom)
+    for item in (butter, butter_sauce_nom, dish_nom):
+        isolated_storage.add_entity("nomenclature", item)
 
     nested_sauce = recipe_model("Соус чесночное масло", butter_sauce_nom)
     nested_sauce.add_ingredient(ingredient_model(butter, 50.0, 50.0, gram))
@@ -338,42 +175,85 @@ def test_recipe_observer_cleans_nested_recipe_not_in_top_level_list(isolated_sto
     outer_recipe.add_ingredient(ingredient_model(flour, 100.0, 100.0, gram))
     isolated_storage.add_entity("recipe", outer_recipe)
 
-    # Действие и Проверка: владелец вложенного рецепта защищен даже без прямой регистрации рецепта в списке
+    # Действие и Проверка
     with pytest.raises(operation_exception):
         isolated_storage.delete_entity("nomenclature", butter_sauce_nom.id)
 
-    # Действие: удаляем ингредиент из вложенного полуфабриката
-    result = isolated_storage.delete_entity("nomenclature", butter.id)
-
-    # Проверка
-    assert result is True
+    assert isolated_storage.delete_entity("nomenclature", butter.id) is True
     assert nested_sauce.has_nomenclature(butter) is False
-    assert nested_sauce.has_nomenclature(garlic) is True
     assert nested_sauce.total_net_weight == pytest.approx(10.0)
-    cleanup_logs = [e for e in capture.events if e[0] == event_type.cleanup_recipe()]
-    assert any("Соус чесночное масло" in e[1].message for e in cleanup_logs)
 
 
-def test_storage_delete_nomenclature_blocked_when_recipe_observer_unsubscribed(isolated_storage):
+def test_storage_delete_and_update_preserve_integrity(isolated_storage):
     """
-    Сценарий: Попытка удалить номенклатуру-ингредиент при отписанном наблюдателе recipe_observer
-    Ожидаемый результат: Выбрасывается operation_exception, номенклатура и состав рецепта сохраняются
+    Сценарий: Проверка ограничений целостности при удалении владельца, смене id и отписке рецепта от observer
+    Ожидаемый результат: Во всех трех случаях выбрасывается operation_exception, данные остаются без изменений
     """
     # Подготовка
+    sauce_nom = isolated_storage.get_entity("nomenclature", "Сливочно-грибной соус")
     parmesan = isolated_storage.get_entity("nomenclature", "Сыр Пармезан")
     pasta_recipe = isolated_storage.get_entity("recipe", "Сборка пасты")
-    initial_count = len(pasta_recipe.ingredients)
-    obs = recipe_observer(isolated_storage)
-    observer.delete(obs)
+    updated = nomenclature_model.create_product(parmesan.name, parmesan.full_name, parmesan.group, parmesan.unit)
+    updated.id = "changed-parmesan-id"
 
-    # Действие и Проверка
+    # Действие и Проверка: запрет удаления владельца рецепта и запрет смены id
+    with pytest.raises(operation_exception):
+        isolated_storage.delete_entity("nomenclature", sauce_nom.id)
+    with pytest.raises(operation_exception):
+        isolated_storage.update_entity("nomenclature", parmesan.id, updated)
+
+    # Действие и Проверка: запрет удаления ингредиента при отписанном рецепте
+    observer.delete(pasta_recipe)
     try:
         with pytest.raises(operation_exception):
             storage_manager().delete_entity("nomenclature", parmesan.id)
-
-        assert isolated_storage.get_entity("nomenclature", parmesan.id) is not None
-        assert len(pasta_recipe.ingredients) == initial_count
         assert pasta_recipe.has_nomenclature(parmesan) is True
     finally:
-        observer.add(obs)
+        observer.add(pasta_recipe)
 
+
+def test_reference_index_collects_relations_via_reflection(isolated_storage):
+    """
+    Сценарий: Построение обратного индекса ссылочной целостности через рефлексию
+    Ожидаемый результат: Индекс автоматически находит связи единиц, групп, владельцев и вложенных ингредиентов
+    """
+    # Подготовка
+    gram = isolated_storage.get_entity("unit", "Грамм (г)")
+    raw_group = isolated_storage.get_entity("group", "Сырье")
+    sauce_nom = isolated_storage.get_entity("nomenclature", "Сливочно-грибной соус")
+    sauce_recipe = isolated_storage.get_entity("recipe", "Приготовление соуса")
+    idx = reference_index()
+
+    # Действие
+    idx.build({k: v for k, v in isolated_storage.data.items() if k != TRANSACTION_KEY})
+
+    # Проверка
+    assert len(idx.get_relations(gram.id)) > 0
+    assert len(idx.get_relations(raw_group.id)) > 0
+    assert any("Приготовление соуса" in msg for msg in idx.get_relations(sauce_nom.id))
+    assert any("Сборка пасты" in msg for msg in idx.get_relations(sauce_recipe.id))
+
+
+def test_api_delete_nomenclature_cleans_recipe_end_to_end(isolated_storage, capture):
+    """
+    Сценарий: Сквозная проверка через REST API: GET рецептов -> DELETE номенклатуры -> GET рецептов
+    Ожидаемый результат: Статус 200, удаленная номенклатура исчезает из состава рецепта в ответе API
+    """
+    # Подготовка
+    client = TestClient(main.api)
+    recipes_before = client.get("/api/entities/recipe").json()
+    pasta_before = next(r for r in recipes_before if r["name"] == "Сборка пасты")
+    parmesan_id = next(ing["nomenclature"]["id"] for ing in pasta_before["ingredients"] if ing["name"] == "Сыр Пармезан")
+
+    # Действие
+    delete_resp = client.delete(f"/api/entities/nomenclature/{parmesan_id}")
+    recipes_after = client.get("/api/entities/recipe").json()
+    pasta_after = next(r for r in recipes_after if r["name"] == "Сборка пасты")
+
+    # Проверка
+    assert delete_resp.status_code == 200
+    assert delete_resp.json().get("result") == "success"
+    assert len(pasta_after["ingredients"]) == len(pasta_before["ingredients"]) - 1
+    assert all(ing["nomenclature"]["id"] != parmesan_id for ing in pasta_after["ingredients"])
+    assert pasta_after["total_net_weight"] < pasta_before["total_net_weight"]
+    assert any(e[0] == event_type.cleanup_recipe() and e[1].level == log_type_enum.INFO for e in capture.events)

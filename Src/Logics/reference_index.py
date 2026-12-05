@@ -1,77 +1,113 @@
-from Src.Core.constants import UNIT_KEY, NOMENCLATURE_KEY, RECIPE_KEY
-from Src.Models.recipe_model import recipe_model
+from Src.Core.base_model import base_model
+from Src.Core.common import common
 
 
 class reference_index:
     """
     Обратный индекс ссылочной целостности доменных сущностей
-    Разделяет зависимости на строгие и каскадные с помощью декларативных правил
+    Собирает связи между объектами через рефлексию
     """
 
-    __STRICT: str = "strict"
-    __CASCADE: str = "cascade"
-
-    # Таблица прямых связей: ключ коллекции -> кортеж
-    __ENTITY_RULES = {
-        UNIT_KEY: (
-            ("base_unit", "Единица измерения '{item.name}' использует её как базовую единицу", __STRICT, True),
-        ),
-        NOMENCLATURE_KEY: (
-            ("group", "Номенклатура '{item.name}' входит в эту группу", __STRICT, False),
-            ("unit", "Номенклатура '{item.name}' использует эту единицу измерения", __STRICT, False),
-        ),
-        RECIPE_KEY: (
-            ("owner", "Рецепт '{item.name}' привязан к этой номенклатуре как владелец", __STRICT, False),
-        ),
-    }
-
-    # Таблица связей внутри ингредиентов рецепта
-    __INGREDIENT_RULES = (
-        ("unit", "Рецепт '{recipe.name}' использует эту единицу измерения в ингредиенте '{item.name}'", __STRICT, False),
-        ("nomenclature", "Рецепт '{recipe.name}' использует эту номенклатуру в ингредиенте '{item.name}'", __CASCADE, False),
-        ("recipe", "Рецепт '{recipe.name}' включает этот рецепт как полуфабрикат", __STRICT, True),
-    )
-
-    def __init__(self):
-        self.__indexes: dict = {self.__STRICT: {}, self.__CASCADE: {}}
+    def __init__(self) -> None:
+        """Инициализирует словарь обратных связей"""
+        self.__index: dict = {}
 
     def build(self, data: dict) -> None:
-        """Перестраивает обратные индексы зависимостей по коллекциям хранилища"""
-        self.__indexes[self.__STRICT].clear()
-        self.__indexes[self.__CASCADE].clear()
+        """Перестраивает обратный индекс зависимостей по коллекциям хранилища"""
+        self.__index.clear()
+        roots = [
+            item for items in data.values() for item in items
+            if isinstance(item, base_model)
+        ]
+        known_ids = {str(item.id).strip() for item in roots}
+        seen_roots: set[str] = set()
 
-        all_recipes = recipe_model.collect_all(data.get(RECIPE_KEY, []))
-        collections = {**data, RECIPE_KEY: all_recipes}
+        for root in roots:
+            self._index_root(root, known_ids, seen_roots)
 
-        for key, rules in self.__ENTITY_RULES.items():
-            for item in collections.get(key, []):
-                self._apply_rules(item, rules, {"item": item})
+    def _index_root(self, root: base_model, known_ids: set, seen_roots: set) -> None:
+        """Индексирует все зависимости одной корневой доменной сущности"""
+        root_id = str(root.id).strip()
+        if root_id in seen_roots:
+            return
 
-        for recipe in all_recipes:
-            for ing in getattr(recipe, "ingredients", []):
-                self._apply_rules(ing, self.__INGREDIENT_RULES, {"recipe": recipe, "item": ing}, self_obj=recipe)
+        seen_roots.add(root_id)
+        self._collect_fields(root, root, known_ids, seen_roots, set())
 
-    def _apply_rules(self, item: object, rules: tuple, context: dict, self_obj: object = None) -> None:
-        """Применяет декларативные правила связей к объекту"""
-        guard_owner = self_obj or item
-        for attr, template, kind, exclude_self in rules:
-            target = getattr(item, attr, None)
-            if target is None or (exclude_self and str(target.id) == str(guard_owner.id)):
+    def _collect_fields(self, source: base_model, root: base_model, known_ids: set,
+                        seen_roots: set, seen_nested: set) -> None:
+        """Рекурсивно собирает ссылки на доменные модели через свойства объекта"""
+        if id(source) in seen_nested:
+            return
+        seen_nested.add(id(source))
+
+        for field_name in common.get_fields(source):
+            value = getattr(source, field_name, None)
+            if isinstance(value, base_model):
+                self._register_reference(source, field_name, value, root, known_ids, seen_roots)
+            elif isinstance(value, (list, tuple)):
+                self._collect_sequence(value, root, known_ids, seen_roots, seen_nested)
+
+    def _collect_sequence(self, items: list | tuple, root: base_model, known_ids: set,
+                          seen_roots: set, seen_nested: set) -> None:
+        """Обходит составные коллекции внутри модели"""
+        for element in items:
+            if not isinstance(element, base_model):
                 continue
 
-            self._add(self.__indexes[kind], target.id, template.format(**context))
+            elem_id = str(element.id).strip()
+            if elem_id in known_ids:
+                if elem_id != str(root.id).strip():
+                    self._add(elem_id, root, f"Сущность '{root.name}' ссылается на '{element.name}'")
+                continue
 
-    def _add(self, index: dict, target_id: str, description: str) -> None:
-        tid = str(target_id).strip()
-        index.setdefault(tid, []).append(description)
+            self._collect_fields(element, root, known_ids, seen_roots, seen_nested)
 
-    def get_relations(self, target_id: str, include_cascade: bool = True) -> list:
-        """
-        Поиск связей сущности
-        include_cascade=False исключает связи, которые очищаются каскадно через Наблюдатель
-        """
+    def _register_reference(self, source: base_model, field_name: str, target: base_model,
+                            root: base_model, known_ids: set, seen_roots: set) -> None:
+        """Регистрирует связь между корневой сущностью и целевым доменным объектом"""
+        target_id = str(target.id).strip()
+        if target_id == str(root.id).strip():
+            return
+
+        field_title = common.get_field_title(source, field_name)
+        item_note = f" (элемент '{source.name}')" if source is not root else ""
+        description = f"Сущность '{root.name}'{item_note} использует '{target.name}' ({field_title})"
+        self._add(target_id, root, description)
+
+        # Если ссылка ведет на вложенную составную сущность не из верхнего списка, индексируем ее
+        if target_id not in known_ids and self._has_nested_collections(target):
+            self._index_root(target, known_ids, seen_roots)
+
+    @staticmethod
+    def _has_nested_collections(entity: base_model) -> bool:
+        """Проверяет, содержит ли модель списочные свойства с вложенными сущностями"""
+        return any(
+            isinstance(getattr(entity, name, None), (list, tuple))
+            for name in common.get_fields(entity)
+        )
+
+    def _add(self, target_id: str, owner: base_model, description: str) -> None:
+        """Добавляет запись о зависимости в обратный индекс"""
         tid = str(target_id).strip()
-        strict = list(self.__indexes[self.__STRICT].get(tid, []))
-        if not include_cascade:
-            return strict
-        return strict + list(self.__indexes[self.__CASCADE].get(tid, []))
+        self.__index.setdefault(tid, []).append((owner, description))
+
+    @staticmethod
+    def _can_observer_release(owner: object, entity: object, active_observers: list) -> bool:
+        """Проверяет, является ли связанный объект активным наблюдателем, способным сам очистить связь"""
+        is_subscribed = any(handler is owner for handler in active_observers)
+        if not is_subscribed or not hasattr(owner, "can_release"):
+            return False
+        return owner.can_release(entity)
+
+    def get_relations(self, target_id: str, cleanup_entity: object = None, active_observers: list = None) -> list:
+        """Возвращает описания зависимостей, блокирующих удаление или изменение сущности"""
+        tid = str(target_id).strip()
+        entries = self.__index.get(tid, [])
+        if cleanup_entity is None or active_observers is None:
+            return [desc for _, desc in entries]
+
+        return [
+            desc for owner, desc in entries
+            if not self._can_observer_release(owner, cleanup_entity, active_observers)
+        ]
