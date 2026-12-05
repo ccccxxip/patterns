@@ -1,7 +1,8 @@
 from Src.Core.abstract_manager import abstract_manager
+from Src.Core.abstract_observer import abstract_observer
 from Src.Core.validator import validator, operation_exception
 from Src.Core.event_type import event_type
-from Src.Core.constants import TRANSACTION_KEY
+from Src.Core.constants import TRANSACTION_KEY, NOMENCLATURE_KEY, RECIPE_KEY
 from Src.Core.log_subsystem import log_subsystem
 from Src.Dtos.log_type_enum import log_type_enum
 from Src.Models.log_model import log_model
@@ -43,17 +44,25 @@ class storage_manager(abstract_manager):
                 "warehouse": [],
                 "unit": [],
                 "group": [],
-                "nomenclature": [],
-                "recipe": [],
-                "transaction": []
+                NOMENCLATURE_KEY: [],
+                RECIPE_KEY: [],
+                TRANSACTION_KEY: []
             }
             self.__ref_index = reference_index()
+
+    def _ensure_observers(self) -> None:
+        """Регистрирует загруженные доменные сущности, выступающие наблюдателями"""
+        for items in self.__data.values():
+            for item in items:
+                if isinstance(item, abstract_observer):
+                    observer.add(item)
 
     def load(self, file_name: str = "") -> None:
         """
         сразу делегирует работу методу генерации данных
         """
         self._is_loaded = self.convert()
+        self._ensure_observers()
 
     def convert(self) -> bool:
         """
@@ -115,14 +124,14 @@ class storage_manager(abstract_manager):
             dish = nomenclature_model.create_product("Паста сливочная с курицей", "Паста сливочная с курицей", finished, pcs)
 
             for item in (flour, sugar, chicken, mushrooms, cream, oil, garlic, salt, pasta, parmesan, sauce, box, dish):
-                self.add("nomenclature", item)
+                self.add(NOMENCLATURE_KEY, item)
 
             # Рецепты (фабричные методы recipe_model)
             sauce_recipe = recipe_model.create_sauce_recipe(sauce, chicken, mushrooms, cream, oil, garlic, salt)
             pasta_recipe = recipe_model.create_pasta_recipe(dish, pasta, sauce_recipe, parmesan, box, g)
 
-            self.add("recipe", sauce_recipe)
-            self.add("recipe", pasta_recipe)
+            self.add(RECIPE_KEY, sauce_recipe)
+            self.add(RECIPE_KEY, pasta_recipe)
 
             # Складские транзакции (движения номенклатуры)
             from Src.Models.transaction_model import transaction_model
@@ -132,8 +141,8 @@ class storage_manager(abstract_manager):
             period_out = datetime.datetime(2026, 11, 10, 15, 30)
 
             for nom in (flour, sugar, chicken, mushrooms, cream, oil, garlic, salt, pasta, parmesan):
-                self.add("transaction", transaction_model.create_receipt(main_warehouse, nom, nom.unit, 100.0, period_in))
-                self.add("transaction", transaction_model.create_expense(main_warehouse, nom, nom.unit, 25.0, period_out))
+                self.add(TRANSACTION_KEY, transaction_model.create_receipt(main_warehouse, nom, nom.unit, 100.0, period_in))
+                self.add(TRANSACTION_KEY, transaction_model.create_expense(main_warehouse, nom, nom.unit, 25.0, period_out))
 
             # Отключаем флаг, чтобы не дублировать данные при следующих запусках
             set_mgr.settings.is_first_start = False
@@ -145,7 +154,8 @@ class storage_manager(abstract_manager):
         """Перестроить обратный индекс ссылочной целостности"""
         if not hasattr(self, "_storage_manager__ref_index") or self.__ref_index is None:
             self.__ref_index = reference_index()
-        self.__ref_index.build(self.__data)
+        reference_data = {k: v for k, v in self.__data.items() if k != TRANSACTION_KEY}
+        self.__ref_index.build(reference_data)
 
     def add(self, key: str, item) -> None:
         """
@@ -163,6 +173,7 @@ class storage_manager(abstract_manager):
         if item in self.__data[key]:
             return
         self.__data[key].append(item)
+        self._sync_observer(add_item=item)
 
         # Оповещение наблюдателей
         if key == TRANSACTION_KEY:
@@ -177,16 +188,7 @@ class storage_manager(abstract_manager):
             )
             return
 
-        item_id = item.id
-        observer.create(
-            event_type.create_entity(),
-            log_model(
-                subsystem=log_subsystem.CRUD,
-                level=log_type_enum.INFO,
-                event=event_type.create_entity(),
-                message=f"Создана сущность '{key}': {item.name} (id={item_id})"
-            )
-        )
+        self._log_crud(event_type.create_entity(), f"Создана сущность '{key}': {item.name} (id={item.id})")
 
     @property
     def data(self) -> dict:
@@ -206,15 +208,15 @@ class storage_manager(abstract_manager):
 
     @property
     def nomenclatures(self) -> list:
-        return self.__data["nomenclature"]
+        return self.__data[NOMENCLATURE_KEY]
 
     @property
     def recipes(self) -> list:
-        return self.__data["recipe"]
+        return self.__data[RECIPE_KEY]
 
     @property
     def transactions(self) -> list:
-        return self.__data.get("transaction", [])
+        return self.__data.get(TRANSACTION_KEY, [])
 
     @staticmethod
     def transaction_key() -> str:
@@ -253,7 +255,7 @@ class storage_manager(abstract_manager):
                 return item
         return None
 
-    def check_relations(self, entity_type: str, item_id: str) -> list:
+    def check_relations(self, entity_type: str, item_id: str, cleanup_entity: object = None) -> list:
         """
         Проверяет ссылочную целостность через обратный индекс
         Возвращает список текстовых описаний найденных связей
@@ -265,24 +267,66 @@ class storage_manager(abstract_manager):
             self.__ref_index = reference_index()
             self.rebuild_index()
 
-        return self.__ref_index.get_relations(item_id)
+        if cleanup_entity is None:
+            return self.__ref_index.get_relations(item_id)
 
-    def add_entity(self, entity_type: str, item) -> object:
-        """
-        Добавляет доменную сущность с проверкой уникальности id
-        """
+        return self.__ref_index.get_relations(
+            item_id,
+            cleanup_entity=cleanup_entity,
+            active_observers=observer.handlers
+        )
+
+    def _resolve_collection_key(self, entity_type: str) -> str:
+        """Загружает хранилище (если нужно) и возвращает нормализованный ключ коллекции"""
         if not self.is_loaded:
             self.load()
 
         k = self.normalize_key(entity_type)
         if k not in self.__data:
             raise operation_exception(f"Неизвестный тип сущности: '{entity_type}'")
+        return k
 
+    def _find_existing(self, entity_type: str, item_id: str) -> tuple[str, object]:
+        """Находит существующую сущность по типу и id либо выбрасывает исключение"""
+        k = self._resolve_collection_key(entity_type)
+        existing = self.get_entity(k, item_id)
+        if existing is None:
+            raise operation_exception(f"Сущность типа '{k}' с id '{item_id}' не найдена")
+        return k, existing
+
+    def _ensure_no_relations(self, entity_key: str, item_id: str, error_prefix: str, cleanup_entity: object = None) -> None:
+        """Проверяет отсутствие блокирующих зависимостей перед удалением или сменой id"""
+        relations = self.check_relations(entity_key, item_id, cleanup_entity=cleanup_entity)
+        if relations:
+            raise operation_exception(f"{error_prefix}: {'; '.join(relations)}")
+
+    def _sync_observer(self, remove_item: object = None, add_item: object = None) -> None:
+        """Обновляет подписку сущностей-наблюдателей при изменении коллекции"""
+        if isinstance(remove_item, abstract_observer):
+            observer.delete(remove_item)
+        if isinstance(add_item, abstract_observer):
+            observer.add(add_item)
+
+    def _log_crud(self, ev: event_type, message: str) -> None:
+        """Отправляет CRUD-событие логирования в диспетчер наблюдателей"""
+        observer.create(
+            ev,
+            log_model(
+                subsystem=log_subsystem.CRUD,
+                level=log_type_enum.INFO,
+                event=ev,
+                message=message
+            )
+        )
+
+    def add_entity(self, entity_type: str, item) -> object:
+        """
+        Добавляет доменную сущность с проверкой уникальности id
+        """
+        k = self._resolve_collection_key(entity_type)
         item_id = getattr(item, "id", None)
-        if item_id:
-            for existing in self.__data[k]:
-                if getattr(existing, "id", None) == item_id:
-                    raise operation_exception(f"Сущность типа '{k}' с id '{item_id}' уже существует")
+        if item_id and any(getattr(existing, "id", None) == item_id for existing in self.__data[k]):
+            raise operation_exception(f"Сущность типа '{k}' с id '{item_id}' уже существует")
 
         self.add(k, item)
         self.rebuild_index()
@@ -292,74 +336,39 @@ class storage_manager(abstract_manager):
         """
         Удаляет доменную сущность с контролем ссылочной целостности
         """
-        if not self.is_loaded:
-            self.load()
-
-        k = self.normalize_key(entity_type)
-        if k not in self.__data:
-            raise operation_exception(f"Неизвестный тип сущности: '{entity_type}'")
-
-        existing = self.get_entity(k, item_id)
-        if existing is None:
-            raise operation_exception(f"Сущность типа '{k}' с id '{item_id}' не найдена")
-
-        # Контроль связей: запрещено удалять, если есть зависимости
-        relations = self.check_relations(k, existing.id)
-        if relations:
-            reasons = "; ".join(relations)
-            raise operation_exception(
-                f"Запрещено удалять сущность '{k}' с id '{item_id}', так как она связана с другими объектами: {reasons}"
-            )
+        k, existing = self._find_existing(entity_type, item_id)
+        self._ensure_no_relations(
+            k,
+            existing.id,
+            f"Запрещено удалять сущность '{k}' с id '{item_id}', так как она связана с другими объектами",
+            cleanup_entity=existing
+        )
 
         self.__data[k].remove(existing)
+        self._sync_observer(remove_item=existing)
+        self._log_crud(event_type.delete_entity(), f"Удалена сущность '{k}': id={item_id}")
+
+        if k == NOMENCLATURE_KEY:
+            observer.create(event_type.delete_nomenclature(), existing)
+
         self.rebuild_index()
-        observer.create(
-            event_type.delete_entity(),
-            log_model(
-                subsystem=log_subsystem.CRUD,
-                level=log_type_enum.INFO,
-                event=event_type.delete_entity(),
-                message=f"Удалена сущность '{k}': id={item_id}"
-            )
-        )
         return True
 
     def update_entity(self, entity_type: str, item_id: str, new_item) -> object:
         """
-        Обновляет сущность. Если изменяется уникальный код (id), проверяет отсутствие связе
+        Обновляет сущность. Если изменяется id, проверяет отсутствие связей
         """
-        if not self.is_loaded:
-            self.load()
+        k, existing = self._find_existing(entity_type, item_id)
+        if getattr(new_item, "id", item_id) != item_id:
+            self._ensure_no_relations(
+                k,
+                item_id,
+                f"Запрещено изменять код (id) сущности '{item_id}', так как она связана с другими объектами"
+            )
 
-        k = self.normalize_key(entity_type)
-        if k not in self.__data:
-            raise operation_exception(f"Неизвестный тип сущности: '{entity_type}'")
-
-        existing = self.get_entity(k, item_id)
-        if existing is None:
-            raise operation_exception(f"Сущность типа '{k}' с id '{item_id}' не найдена")
-
-        new_id = getattr(new_item, "id", item_id)
-        # Если пытаются изменить ID сущности
-        if new_id != item_id:
-            relations = self.check_relations(k, item_id)
-            if relations:
-                reasons = "; ".join(relations)
-                raise operation_exception(
-                    f"Запрещено изменять код (id) сущности '{item_id}', так как она связана с другими объектами: {reasons}"
-                )
-
-        # Заменяем старый объект на новый
         idx = self.__data[k].index(existing)
+        self._sync_observer(remove_item=existing, add_item=new_item)
         self.__data[k][idx] = new_item
         self.rebuild_index()
-        observer.create(
-            event_type.update_entity(),
-            log_model(
-                subsystem=log_subsystem.CRUD,
-                level=log_type_enum.INFO,
-                event=event_type.update_entity(),
-                message=f"Обновлена сущность '{k}': id={item_id}"
-            )
-        )
+        self._log_crud(event_type.update_entity(), f"Обновлена сущность '{k}': id={item_id}")
         return new_item
