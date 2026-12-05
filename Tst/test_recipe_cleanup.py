@@ -36,6 +36,7 @@ class capturing_observer(abstract_observer):
 def isolated_storage():
     """Сбрасывает и заново загружает стартовое хранилище до и после теста"""
     def _reset():
+        """Сбрасывает наблюдателей рецептов и пересоздает стартовые данные"""
         for handler in list(observer.handlers):
             if isinstance(handler, recipe_model):
                 observer.delete(handler)
@@ -182,6 +183,10 @@ def test_recipe_cleans_nested_recipe_not_in_top_level_list(isolated_storage, cap
     assert isolated_storage.delete_entity("nomenclature", butter.id) is True
     assert nested_sauce.has_nomenclature(butter) is False
     assert nested_sauce.total_net_weight == pytest.approx(10.0)
+    assert any(
+        e[0] == event_type.cleanup_recipe() and e[1].level == log_type_enum.INFO and "Соус чесночное масло" in e[1].message
+        for e in capture.events
+    )
 
 
 def test_storage_delete_and_update_preserve_integrity(isolated_storage):

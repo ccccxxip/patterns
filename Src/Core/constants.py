@@ -22,7 +22,6 @@ ACCOUNT_LENGTH: int = 20
 TRANSACTION_KEY: str = "transaction"
 
 # Ключи словаря хранилища для доменных сущностей
-UNIT_KEY: str = "unit"
 NOMENCLATURE_KEY: str = "nomenclature"
 RECIPE_KEY: str = "recipe"
 
