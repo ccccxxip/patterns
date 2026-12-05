@@ -1,5 +1,6 @@
 from Src.Core.base_model import base_model
 from Src.Core.exception import arguments_exception
+from Src.Core.validator import validator
 from Src.Models.ingredient_model import ingredient_model
 from Src.Models.nomenclature_model import nomenclature_model
 from Src.Models.unit_model import unit_model
@@ -108,6 +109,22 @@ class recipe_model(base_model):
         """ Удаляет ингредиент из рецепта (если его там нет, ничего не происходит) """
         if ingredient in self._ingredients:
             self._ingredients.remove(ingredient)
+
+    def has_nomenclature(self, nomenclature: nomenclature_model) -> bool:
+        """Проверяет, входит ли указанная номенклатура в состав ингредиентов рецепта"""
+        validator.validate(nomenclature, nomenclature_model, field_name="nomenclature")
+        return any(ing.nomenclature == nomenclature for ing in self._ingredients)
+
+    def remove_nomenclature(self, nomenclature: nomenclature_model) -> list[ingredient_model]:
+        """
+        Удаляет из состава рецепта все ингредиенты с указанной номенклатурой
+        Возвращает список удаленных ингредиентов
+        """
+        validator.validate(nomenclature, nomenclature_model, field_name="nomenclature")
+        to_remove = [ing for ing in self._ingredients if ing.nomenclature == nomenclature]
+        for ing in to_remove:
+            self.remove_ingredient(ing)
+        return to_remove
 
     @property
     def total_net_weight(self) -> float:

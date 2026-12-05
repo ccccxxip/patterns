@@ -14,6 +14,8 @@ class event_type(str, Enum):
     CREATE_ENTITY = "create_entity"
     UPDATE_ENTITY = "update_entity"
     DELETE_ENTITY = "delete_entity"
+    DELETE_NOMENCLATURE = "delete_nomenclature"
+    CLEANUP_RECIPE = "cleanup_recipe"
 
     # Складские операции
     WAREHOUSE_TRANSACTION = "warehouse_transaction"
@@ -56,3 +58,13 @@ class event_type(str, Enum):
     def api_request(cls) -> "event_type":
         """вызов Web-метода API"""
         return cls.API_REQUEST
+
+    @classmethod
+    def delete_nomenclature(cls) -> "event_type":
+        """удаление номенклатуры"""
+        return cls.DELETE_NOMENCLATURE
+
+    @classmethod
+    def cleanup_recipe(cls) -> "event_type":
+        """очистка состава рецепта от удаленной номенклатуры"""
+        return cls.CLEANUP_RECIPE

@@ -1,11 +1,12 @@
 from Src.Core.abstract_manager import abstract_manager
 from Src.Core.validator import validator, operation_exception
 from Src.Core.event_type import event_type
-from Src.Core.constants import TRANSACTION_KEY
+from Src.Core.constants import TRANSACTION_KEY, NOMENCLATURE_KEY, RECIPE_KEY
 from Src.Core.log_subsystem import log_subsystem
 from Src.Dtos.log_type_enum import log_type_enum
 from Src.Models.log_model import log_model
 from Src.Logics.observer import observer
+from Src.Logics.recipe_observer import recipe_observer
 from Src.Logics.settings_manager import settings_manager
 from Src.Logics.reference_index import reference_index
 
@@ -43,11 +44,18 @@ class storage_manager(abstract_manager):
                 "warehouse": [],
                 "unit": [],
                 "group": [],
-                "nomenclature": [],
-                "recipe": [],
-                "transaction": []
+                NOMENCLATURE_KEY: [],
+                RECIPE_KEY: [],
+                TRANSACTION_KEY: []
             }
             self.__ref_index = reference_index()
+        self._ensure_observers()
+
+    def _ensure_observers(self) -> None:
+        """Гарантирует регистрацию наблюдателей, связанных с жизненным циклом хранилища"""
+        if not hasattr(self, "_storage_manager__recipe_observer") or self.__recipe_observer is None:
+            self.__recipe_observer = recipe_observer(self)
+        observer.add(self.__recipe_observer)
 
     def load(self, file_name: str = "") -> None:
         """
@@ -115,14 +123,14 @@ class storage_manager(abstract_manager):
             dish = nomenclature_model.create_product("Паста сливочная с курицей", "Паста сливочная с курицей", finished, pcs)
 
             for item in (flour, sugar, chicken, mushrooms, cream, oil, garlic, salt, pasta, parmesan, sauce, box, dish):
-                self.add("nomenclature", item)
+                self.add(NOMENCLATURE_KEY, item)
 
             # Рецепты (фабричные методы recipe_model)
             sauce_recipe = recipe_model.create_sauce_recipe(sauce, chicken, mushrooms, cream, oil, garlic, salt)
             pasta_recipe = recipe_model.create_pasta_recipe(dish, pasta, sauce_recipe, parmesan, box, g)
 
-            self.add("recipe", sauce_recipe)
-            self.add("recipe", pasta_recipe)
+            self.add(RECIPE_KEY, sauce_recipe)
+            self.add(RECIPE_KEY, pasta_recipe)
 
             # Складские транзакции (движения номенклатуры)
             from Src.Models.transaction_model import transaction_model
@@ -132,8 +140,8 @@ class storage_manager(abstract_manager):
             period_out = datetime.datetime(2026, 11, 10, 15, 30)
 
             for nom in (flour, sugar, chicken, mushrooms, cream, oil, garlic, salt, pasta, parmesan):
-                self.add("transaction", transaction_model.create_receipt(main_warehouse, nom, nom.unit, 100.0, period_in))
-                self.add("transaction", transaction_model.create_expense(main_warehouse, nom, nom.unit, 25.0, period_out))
+                self.add(TRANSACTION_KEY, transaction_model.create_receipt(main_warehouse, nom, nom.unit, 100.0, period_in))
+                self.add(TRANSACTION_KEY, transaction_model.create_expense(main_warehouse, nom, nom.unit, 25.0, period_out))
 
             # Отключаем флаг, чтобы не дублировать данные при следующих запусках
             set_mgr.settings.is_first_start = False
@@ -206,15 +214,15 @@ class storage_manager(abstract_manager):
 
     @property
     def nomenclatures(self) -> list:
-        return self.__data["nomenclature"]
+        return self.__data[NOMENCLATURE_KEY]
 
     @property
     def recipes(self) -> list:
-        return self.__data["recipe"]
+        return self.__data[RECIPE_KEY]
 
     @property
     def transactions(self) -> list:
-        return self.__data.get("transaction", [])
+        return self.__data.get(TRANSACTION_KEY, [])
 
     @staticmethod
     def transaction_key() -> str:
@@ -253,7 +261,7 @@ class storage_manager(abstract_manager):
                 return item
         return None
 
-    def check_relations(self, entity_type: str, item_id: str) -> list:
+    def check_relations(self, entity_type: str, item_id: str, include_cascade: bool = True) -> list:
         """
         Проверяет ссылочную целостность через обратный индекс
         Возвращает список текстовых описаний найденных связей
@@ -265,7 +273,7 @@ class storage_manager(abstract_manager):
             self.__ref_index = reference_index()
             self.rebuild_index()
 
-        return self.__ref_index.get_relations(item_id)
+        return self.__ref_index.get_relations(item_id, include_cascade=include_cascade)
 
     def add_entity(self, entity_type: str, item) -> object:
         """
@@ -303,8 +311,11 @@ class storage_manager(abstract_manager):
         if existing is None:
             raise operation_exception(f"Сущность типа '{k}' с id '{item_id}' не найдена")
 
-        # Контроль связей: запрещено удалять, если есть зависимости
-        relations = self.check_relations(k, existing.id)
+        self._ensure_observers()
+
+        # Контроль связей: для номенклатуры связи в ингредиентах рецепта очищаются через Наблюдатель
+        include_cascade = (k != NOMENCLATURE_KEY)
+        relations = self.check_relations(k, existing.id, include_cascade=include_cascade)
         if relations:
             reasons = "; ".join(relations)
             raise operation_exception(
@@ -312,7 +323,6 @@ class storage_manager(abstract_manager):
             )
 
         self.__data[k].remove(existing)
-        self.rebuild_index()
         observer.create(
             event_type.delete_entity(),
             log_model(
@@ -322,6 +332,11 @@ class storage_manager(abstract_manager):
                 message=f"Удалена сущность '{k}': id={item_id}"
             )
         )
+
+        if k == NOMENCLATURE_KEY:
+            observer.create(event_type.delete_nomenclature(), existing)
+
+        self.rebuild_index()
         return True
 
     def update_entity(self, entity_type: str, item_id: str, new_item) -> object:

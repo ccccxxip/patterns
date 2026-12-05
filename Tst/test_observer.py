@@ -56,6 +56,8 @@ def test_event_type_constants():
     assert event_type.delete_entity() == "delete_entity"
     assert event_type.warehouse_transaction() == "warehouse_transaction"
     assert event_type.api_request() == "api_request"
+    assert event_type.delete_nomenclature() == "delete_nomenclature"
+    assert event_type.cleanup_recipe() == "cleanup_recipe"
 
 
 def test_observer_add_and_create_notifies_handler():

@@ -21,6 +21,11 @@ ACCOUNT_LENGTH: int = 20
 # Ключ словаря хранилища для складских транзакций
 TRANSACTION_KEY: str = "transaction"
 
+# Ключи словаря хранилища для доменных сущностей
+UNIT_KEY: str = "unit"
+NOMENCLATURE_KEY: str = "nomenclature"
+RECIPE_KEY: str = "recipe"
+
 # Формат отметки времени в лог-файле
 LOG_DATETIME_FORMAT: str = "%Y-%m-%d %H:%M:%S"
 

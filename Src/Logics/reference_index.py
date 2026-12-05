@@ -1,45 +1,73 @@
+from Src.Core.constants import UNIT_KEY, NOMENCLATURE_KEY, RECIPE_KEY
+
+
 class reference_index:
     """
     Обратный индекс ссылочной целостности доменных сущностей
+    Разделяет зависимости на строгие и каскадные с помощью декларативных правил
     """
+
+    __STRICT: str = "strict"
+    __CASCADE: str = "cascade"
+
+    # Таблица прямых связей: ключ коллекции -> кортеж
+    __ENTITY_RULES = {
+        UNIT_KEY: (
+            ("base_unit", "Единица измерения '{item.name}' использует её как базовую единицу", __STRICT, True),
+        ),
+        NOMENCLATURE_KEY: (
+            ("group", "Номенклатура '{item.name}' входит в эту группу", __STRICT, False),
+            ("unit", "Номенклатура '{item.name}' использует эту единицу измерения", __STRICT, False),
+        ),
+        RECIPE_KEY: (
+            ("owner", "Рецепт '{item.name}' привязан к этой номенклатуре как владелец", __STRICT, False),
+        ),
+    }
+
+    # Таблица связей внутри ингредиентов рецепта
+    __INGREDIENT_RULES = (
+        ("unit", "Рецепт '{recipe.name}' использует эту единицу измерения в ингредиенте '{item.name}'", __STRICT, False),
+        ("nomenclature", "Рецепт '{recipe.name}' использует эту номенклатуру в ингредиенте '{item.name}'", __CASCADE, False),
+        ("recipe", "Рецепт '{recipe.name}' включает этот рецепт как полуфабрикат", __STRICT, True),
+    )
+
     def __init__(self):
-        # Словарь: target_id -> list[str] (список сущностей-зависимостей)
-        self.__index: dict = {}
+        self.__indexes: dict = {self.__STRICT: {}, self.__CASCADE: {}}
 
     def build(self, data: dict) -> None:
-        """Перебрасывает коллекции сущностей в обратный индекс зависимостей"""
-        self.__index.clear()
-        
-        # Индексируем связи единиц измерения
-        for u in data.get("unit", []):
-            if u.base_unit and str(u.base_unit.id) != str(u.id):
-                self._add(u.base_unit.id, f"Единица измерения '{u.name}' использует её как базовую единицу")
+        """Перестраивает обратные индексы зависимостей по коллекциям хранилища"""
+        self.__indexes[self.__STRICT].clear()
+        self.__indexes[self.__CASCADE].clear()
 
-        # Индексируем связи номенклатуры
-        for n in data.get("nomenclature", []):
-            if n.group:
-                self._add(n.group.id, f"Номенклатура '{n.name}' входит в эту группу")
-            if n.unit:
-                self._add(n.unit.id, f"Номенклатура '{n.name}' использует эту единицу измерения")
+        for key, rules in self.__ENTITY_RULES.items():
+            for item in data.get(key, []):
+                self._apply_rules(item, rules, {"item": item})
 
-        # Индексируем связи рецептов
-        for r in data.get("recipe", []):
-            if r.owner:
-                self._add(r.owner.id, f"Рецепт '{r.name}' привязан к этой номенклатуре как владелец")
-            for ing in getattr(r, "ingredients", []):
-                if ing.unit:
-                    self._add(ing.unit.id, f"Рецепт '{r.name}' использует эту единицу измерения в ингредиенте '{ing.name}'")
-                if ing.nomenclature:
-                    self._add(ing.nomenclature.id, f"Рецепт '{r.name}' использует эту номенклатуру в ингредиенте '{ing.name}'")
-                if getattr(ing, "recipe", None) and str(ing.recipe.id) != str(r.id):
-                    self._add(ing.recipe.id, f"Рецепт '{r.name}' включает этот рецепт как полуфабрикат")
+        for recipe in data.get(RECIPE_KEY, []):
+            for ing in getattr(recipe, "ingredients", []):
+                self._apply_rules(ing, self.__INGREDIENT_RULES, {"recipe": recipe, "item": ing}, self_obj=recipe)
 
-    def _add(self, target_id: str, description: str):
+    def _apply_rules(self, item: object, rules: tuple, context: dict, self_obj: object = None) -> None:
+        """Применяет декларативные правила связей к объекту"""
+        guard_owner = self_obj or item
+        for attr, template, kind, exclude_self in rules:
+            target = getattr(item, attr, None)
+            if target is None or (exclude_self and str(target.id) == str(guard_owner.id)):
+                continue
+
+            self._add(self.__indexes[kind], target.id, template.format(**context))
+
+    def _add(self, index: dict, target_id: str, description: str) -> None:
         tid = str(target_id).strip()
-        if tid not in self.__index:
-            self.__index[tid] = []
-        self.__index[tid].append(description)
+        index.setdefault(tid, []).append(description)
 
-    def get_relations(self, target_id: str) -> list:
-        """ Поиск связей"""
-        return self.__index.get(str(target_id).strip(), [])
+    def get_relations(self, target_id: str, include_cascade: bool = True) -> list:
+        """
+        Поиск связей сущности
+        include_cascade=False исключает связи, которые очищаются каскадно через Наблюдатель
+        """
+        tid = str(target_id).strip()
+        strict = list(self.__indexes[self.__STRICT].get(tid, []))
+        if not include_cascade:
+            return strict
+        return strict + list(self.__indexes[self.__CASCADE].get(tid, []))
