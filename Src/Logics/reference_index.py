@@ -1,4 +1,5 @@
 from Src.Core.constants import UNIT_KEY, NOMENCLATURE_KEY, RECIPE_KEY
+from Src.Models.recipe_model import recipe_model
 
 
 class reference_index:
@@ -39,11 +40,14 @@ class reference_index:
         self.__indexes[self.__STRICT].clear()
         self.__indexes[self.__CASCADE].clear()
 
+        all_recipes = recipe_model.collect_all(data.get(RECIPE_KEY, []))
+        collections = {**data, RECIPE_KEY: all_recipes}
+
         for key, rules in self.__ENTITY_RULES.items():
-            for item in data.get(key, []):
+            for item in collections.get(key, []):
                 self._apply_rules(item, rules, {"item": item})
 
-        for recipe in data.get(RECIPE_KEY, []):
+        for recipe in all_recipes:
             for ing in getattr(recipe, "ingredients", []):
                 self._apply_rules(ing, self.__INGREDIENT_RULES, {"recipe": recipe, "item": ing}, self_obj=recipe)
 

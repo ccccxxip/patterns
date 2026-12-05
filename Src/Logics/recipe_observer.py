@@ -6,6 +6,7 @@ from Src.Dtos.log_type_enum import log_type_enum
 from Src.Logics.observer import observer
 from Src.Models.log_model import log_model
 from Src.Models.nomenclature_model import nomenclature_model
+from Src.Models.recipe_model import recipe_model
 
 
 class recipe_observer(abstract_observer):
@@ -18,8 +19,9 @@ class recipe_observer(abstract_observer):
     def __init__(self, storage=None) -> None:
         self.__storage = storage
 
-    def _get_storage(self):
-        """Возвращает менеджер хранилища"""
+    @property
+    def storage(self):
+        """Возвращает менеджер хранилища, привязанный к наблюдателю"""
         if self.__storage is None:
             from Src.Logics.storage_manager import storage_manager
             self.__storage = storage_manager()
@@ -29,7 +31,7 @@ class recipe_observer(abstract_observer):
         """Два наблюдателя равны, если привязаны к одному хранилищу"""
         if not isinstance(other, recipe_observer):
             return False
-        return self._get_storage() is other._get_storage()
+        return self.storage is other.storage
 
     def __log_cleanup(self, level: log_type_enum, message: str) -> None:
         """Отправляет структурированную запись об очистке рецепта в диспетчер событий"""
@@ -53,7 +55,10 @@ class recipe_observer(abstract_observer):
 
         validator.validate(params, nomenclature_model, field_name="nomenclature")
 
-        recipes = [r for r in self._get_storage().recipes if r.has_nomenclature(params)]
+        recipes = [
+            r for r in recipe_model.collect_all(self.storage.recipes)
+            if r.has_nomenclature(params)
+        ]
         if not recipes:
             self.__log_cleanup(
                 log_type_enum.DEBUG,

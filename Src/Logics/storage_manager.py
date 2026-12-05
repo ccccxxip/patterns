@@ -49,13 +49,20 @@ class storage_manager(abstract_manager):
                 TRANSACTION_KEY: []
             }
             self.__ref_index = reference_index()
-        self._ensure_observers()
+            self._ensure_observers()
 
     def _ensure_observers(self) -> None:
         """Гарантирует регистрацию наблюдателей, связанных с жизненным циклом хранилища"""
         if not hasattr(self, "_storage_manager__recipe_observer") or self.__recipe_observer is None:
             self.__recipe_observer = recipe_observer(self)
         observer.add(self.__recipe_observer)
+
+    def _has_recipe_observer(self) -> bool:
+        """Проверяет, активен ли наблюдатель очистки рецептов для данного хранилища"""
+        return any(
+            isinstance(handler, recipe_observer) and handler.storage is self
+            for handler in observer.handlers
+        )
 
     def load(self, file_name: str = "") -> None:
         """
@@ -311,10 +318,8 @@ class storage_manager(abstract_manager):
         if existing is None:
             raise operation_exception(f"Сущность типа '{k}' с id '{item_id}' не найдена")
 
-        self._ensure_observers()
-
-        # Контроль связей: для номенклатуры связи в ингредиентах рецепта очищаются через Наблюдатель
-        include_cascade = (k != NOMENCLATURE_KEY)
+        # Контроль связей: каскадная очистка ингредиентов возможна только при активном наблюдателе
+        include_cascade = (k != NOMENCLATURE_KEY) or not self._has_recipe_observer()
         relations = self.check_relations(k, existing.id, include_cascade=include_cascade)
         if relations:
             reasons = "; ".join(relations)

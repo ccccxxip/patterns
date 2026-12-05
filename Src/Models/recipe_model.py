@@ -126,6 +126,29 @@ class recipe_model(base_model):
             self.remove_ingredient(ing)
         return to_remove
 
+    def collect_recipes(self, seen: set = None) -> list["recipe_model"]:
+        """Возвращает сам рецепт и все вложенные рецепты-полуфабрикаты без дубликатов"""
+        visited = seen if seen is not None else set()
+        if self.id in visited:
+            return []
+
+        visited.add(self.id)
+        result = [self]
+        for ingredient in self._ingredients:
+            if ingredient.recipe is None:
+                continue
+            result.extend(ingredient.recipe.collect_recipes(visited))
+        return result
+
+    @staticmethod
+    def collect_all(recipes: list) -> list["recipe_model"]:
+        """Собирает плоский список уникальных рецептов, включая вложенные полуфабрикаты"""
+        seen: set[str] = set()
+        result: list[recipe_model] = []
+        for recipe in recipes:
+            result.extend(recipe.collect_recipes(seen))
+        return result
+
     @property
     def total_net_weight(self) -> float:
         """Возвращает общий вес Нетто: сумма Нетто всех ингредиентов"""

@@ -21,10 +21,13 @@ class dummy_observer(abstract_observer):
 
 @pytest.fixture(autouse=True)
 def clean_observer_handlers():
-    """Очистка списка обработчиков до и после каждого теста"""
+    """Очистка списка обработчиков до и после каждого теста с восстановлением прежних наблюдателей"""
+    saved_handlers = list(observer.handlers)
     observer.clear()
     yield
     observer.clear()
+    for handler in saved_handlers:
+        observer.add(handler)
 
 
 def test_abstract_observer_cannot_be_instantiated():

@@ -34,6 +34,7 @@ def isolated_storage():
     def _reset():
         settings_manager().settings.is_first_start = True
         st = storage_manager()
+        st._ensure_observers()
         for items in st.data.values():
             items.clear()
         st.load()
@@ -307,4 +308,72 @@ def test_log_observer_writes_recipe_cleanup_entries_to_file(isolated_storage, tm
     assert "Чеснок" in content
     assert "Приготовление соуса" in content
     assert "object at 0x" not in content
+
+
+def test_recipe_observer_cleans_nested_recipe_not_in_top_level_list(isolated_storage, capture):
+    """
+    Сценарий: Вложенный рецепт-полуфабрикат не добавлен напрямую в storage.recipes, но входит в основной рецепт
+    Ожидаемый результат: Владелец вложенного рецепта защищен от удаления, а его ингредиенты очищаются рекурсивно
+    """
+    # Подготовка
+    gram = isolated_storage.get_entity("unit", "Грамм (г)")
+    semi_group = isolated_storage.get_entity("group", "Полуфабрикаты")
+    raw_group = isolated_storage.get_entity("group", "Сырье")
+    garlic = isolated_storage.get_entity("nomenclature", "Чеснок")
+    flour = isolated_storage.get_entity("nomenclature", "Мука")
+
+    butter = nomenclature_model.create_product("Масло сливочное", "Масло сливочное", raw_group, gram)
+    butter_sauce_nom = nomenclature_model.create_semi_finished("Чесночное масло", "Чесночное масло (п/ф)", semi_group, gram)
+    dish_nom = nomenclature_model.create_product("Брускетта", "Брускетта с чесночным маслом", raw_group, gram)
+    isolated_storage.add_entity("nomenclature", butter)
+    isolated_storage.add_entity("nomenclature", butter_sauce_nom)
+    isolated_storage.add_entity("nomenclature", dish_nom)
+
+    nested_sauce = recipe_model("Соус чесночное масло", butter_sauce_nom)
+    nested_sauce.add_ingredient(ingredient_model(butter, 50.0, 50.0, gram))
+    nested_sauce.add_ingredient(ingredient_model(garlic, 10.0, 12.0, gram))
+
+    outer_recipe = recipe_model("Приготовление брускетты", dish_nom)
+    outer_recipe.add_ingredient(ingredient_model.create_from_recipe(nested_sauce, 30.0))
+    outer_recipe.add_ingredient(ingredient_model(flour, 100.0, 100.0, gram))
+    isolated_storage.add_entity("recipe", outer_recipe)
+
+    # Действие и Проверка: владелец вложенного рецепта защищен даже без прямой регистрации рецепта в списке
+    with pytest.raises(operation_exception):
+        isolated_storage.delete_entity("nomenclature", butter_sauce_nom.id)
+
+    # Действие: удаляем ингредиент из вложенного полуфабриката
+    result = isolated_storage.delete_entity("nomenclature", butter.id)
+
+    # Проверка
+    assert result is True
+    assert nested_sauce.has_nomenclature(butter) is False
+    assert nested_sauce.has_nomenclature(garlic) is True
+    assert nested_sauce.total_net_weight == pytest.approx(10.0)
+    cleanup_logs = [e for e in capture.events if e[0] == event_type.cleanup_recipe()]
+    assert any("Соус чесночное масло" in e[1].message for e in cleanup_logs)
+
+
+def test_storage_delete_nomenclature_blocked_when_recipe_observer_unsubscribed(isolated_storage):
+    """
+    Сценарий: Попытка удалить номенклатуру-ингредиент при отписанном наблюдателе recipe_observer
+    Ожидаемый результат: Выбрасывается operation_exception, номенклатура и состав рецепта сохраняются
+    """
+    # Подготовка
+    parmesan = isolated_storage.get_entity("nomenclature", "Сыр Пармезан")
+    pasta_recipe = isolated_storage.get_entity("recipe", "Сборка пасты")
+    initial_count = len(pasta_recipe.ingredients)
+    obs = recipe_observer(isolated_storage)
+    observer.delete(obs)
+
+    # Действие и Проверка
+    try:
+        with pytest.raises(operation_exception):
+            storage_manager().delete_entity("nomenclature", parmesan.id)
+
+        assert isolated_storage.get_entity("nomenclature", parmesan.id) is not None
+        assert len(pasta_recipe.ingredients) == initial_count
+        assert pasta_recipe.has_nomenclature(parmesan) is True
+    finally:
+        observer.add(obs)
 
