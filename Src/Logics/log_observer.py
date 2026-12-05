@@ -3,7 +3,6 @@ from datetime import datetime
 from Src.Core.abstract_observer import abstract_observer
 from Src.Core.base_model import base_model
 from Src.Core.constants import LOG_DATETIME_FORMAT, LOG_ENCODING, DEFAULT_LOG_PATH
-from Src.Core.event_type import event_type
 from Src.Core.log_subsystem import log_subsystem
 from Src.Dtos.log_type_enum import log_type_enum
 from Src.Models.log_model import log_model
@@ -14,12 +13,8 @@ class log_observer(abstract_observer):
     Наблюдатель для логирования событий в файл
     """
 
-    # Таблица форматирования доменных моделей: событие -> (подсистема, шаблон сообщения)
-    __DOMAIN_EVENT_CONFIG = {
-        event_type.delete_nomenclature(): (log_subsystem.CRUD, "Удаление номенклатуры: '{name}' (id={id})"),
-    }
-
     def __init__(self, log_file: str = DEFAULT_LOG_PATH):
+        """Инициализирует наблюдатель и проверяет наличие директории лога"""
         self.__log_file: str = log_file
         self.__ensure_directory()
 
@@ -46,13 +41,11 @@ class log_observer(abstract_observer):
             return f"{params}\n"
 
         if isinstance(params, base_model):
-            default_cfg = (log_subsystem.SYSTEM, f"{type(params).__name__}: '{{name}}' (id={{id}})")
-            subsystem, template = self.__DOMAIN_EVENT_CONFIG.get(event_types, default_cfg)
             entry = log_model(
-                subsystem=subsystem,
+                subsystem=log_subsystem.SYSTEM,
                 level=log_type_enum.INFO,
                 event=event_types,
-                message=template.format(name=params.name, id=params.id)
+                message=f"{type(params).__name__}: '{params.name}' (id={params.id})"
             )
             return f"{entry}\n"
 
