@@ -21,10 +21,13 @@ class dummy_observer(abstract_observer):
 
 @pytest.fixture(autouse=True)
 def clean_observer_handlers():
-    """Очистка списка обработчиков до и после каждого теста"""
+    """Очистка списка обработчиков до и после каждого теста с восстановлением прежних наблюдателей"""
+    saved_handlers = list(observer.handlers)
     observer.clear()
     yield
     observer.clear()
+    for handler in saved_handlers:
+        observer.add(handler)
 
 
 def test_abstract_observer_cannot_be_instantiated():
@@ -56,6 +59,8 @@ def test_event_type_constants():
     assert event_type.delete_entity() == "delete_entity"
     assert event_type.warehouse_transaction() == "warehouse_transaction"
     assert event_type.api_request() == "api_request"
+    assert event_type.delete_nomenclature() == "delete_nomenclature"
+    assert event_type.cleanup_recipe() == "cleanup_recipe"
 
 
 def test_observer_add_and_create_notifies_handler():
